@@ -85,6 +85,8 @@
 
 - Excluded the nested Vite starter and unused starter assets from Git. Local copies are available, and Smartstock runs from the top-level frontend folder.
 
+- Added scrypt login, revocable sessions, role checks, and lockout. Added versioned product updates and archive-on-remove for sold products. Verified 23 automated tests, TC-10, and dashboard and inventory timing in Edge. Report and account setup are in docs/workshop-report.md and README.md.
+
 ## Known issues and limitations
 - An accidental nested frontend/frontend folder was created.
 - The correct application is in frontend/src.
@@ -100,7 +102,7 @@ From the project root, run:
 
 backend\.venv\Scripts\python.exe -B -m flask --app backend/app.py run
 
-Keep Flask running on port 5000 while using the frontend.
+Keep Flask running on port 5000 while using the frontend. Follow the local sign-in setup in README.md to create accounts.
 
 ## Running the frontend
 Open the correct frontend folder and run:

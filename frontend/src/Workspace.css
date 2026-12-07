@@ -841,3 +841,24 @@ body:has(.theme-dark) { background: #0b171c; }
   .catalog-controls .search-field { flex: 1 1 175px; min-width: 0; }
   .catalog-controls .search-field input { min-width: 0; width: 100%; }
 }
+
+.auth-shell {
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  color: var(--text);
+  background: radial-gradient(ellipse at top right, #579391 0, transparent 65%),
+    linear-gradient(145deg, #193c4a, #28616a 48%, #c6e0da);
+}
+.auth-shell.theme-dark { background: linear-gradient(145deg, #102832, #21525a 55%, #13282e); }
+.auth-card { width: min(100%, 440px); padding: clamp(24px, 5vw, 40px); }
+.auth-brand { display: flex; align-items: center; gap: 10px; color: var(--accent); font-weight: 800; margin-bottom: 26px; }
+.auth-brand span { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 14px; background: var(--soft); }
+.auth-card h1 { font-size: clamp(24px, 5vw, 32px); letter-spacing: -.04em; }
+.auth-card > p { color: var(--muted); margin-top: 8px; }
+.auth-card form { margin-top: 24px; }
+.auth-card [role=alert] { color: var(--text); }
+.auth-card .primary-btn { justify-content: center; width: 100%; }
+@media (min-width: 1231px) and (max-width: 1360px) {
+  .header-search { display: none; }
+}

@@ -102,7 +102,6 @@ def test_inventory_quantity_boundaries(monkeypatch, product, quantity, status, r
         assert writes[0].args[0].lstrip().startswith("INSERT INTO sales")
         assert writes[0].args[1][4] == quantity
         assert writes[1] == call(
-            f"UPDATE products SET quantity = quantity - ? WHERE id = ? RETURNING {smartstock.PRODUCT_COLUMNS}",
+            f"UPDATE products SET quantity = quantity - ?, version = version + 1 WHERE id = ? RETURNING {smartstock.PRODUCT_COLUMNS}",
             (quantity, 1),
         )
-

@@ -1,14 +1,16 @@
 import base64
 import binascii
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request, url_for
 
+from auth import register_auth
 from db import DATABASE_PATH, initialize_database
 
-PRODUCT_COLUMNS = "id, sku, name, category, price_cents, quantity, low_stock_threshold, image_data"
+PRODUCT_COLUMNS = "id, sku, name, category, price_cents, quantity, low_stock_threshold, image_data, version, archived_at"
 SALE_COLUMNS = "id, product_id, sku, product_name, quantity, unit_price_cents, total_cents, created_at, cancelled_at"
 SQLITE_MAX_INTEGER = 2**63 - 1
 MAX_IMAGE_BYTES = 512 * 1024
@@ -23,7 +25,11 @@ def read_product(payload):
         value = payload.get(field)
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{field} must be a nonempty string.")
-        values.append(value.strip())
+        clean = value.strip()
+        maximum = {"sku": 64, "name": 70, "category": 70}[field]
+        if len(clean) > maximum or any(ord(character) < 32 for character in clean):
+            raise ValueError(f"{field} must be at most {maximum} characters with no control characters.")
+        values.append(clean)
 
     for field in ("price_cents", "quantity", "low_stock_threshold"):
         value = payload.get(field)
@@ -69,14 +75,32 @@ def read_sale_date(value):
         raise ValueError("Sale date must be valid and cannot be in the future.") from error
 
 
+def read_version(payload):
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if type(version) is not int or not 0 <= version < SQLITE_MAX_INTEGER:
+        raise ValueError("A valid product version is required.")
+    return version
+
+
 def create_app(database_path=DATABASE_PATH):
     app = Flask(__name__)
+    app.config.update(
+        MAX_CONTENT_LENGTH=768 * 1024,
+        SESSION_COOKIE_SECURE=os.environ.get("SMARTSTOCK_SECURE_COOKIES") == "1",
+    )
     initialize_database(database_path)
 
     def connect():
         connection = sqlite3.connect(database_path)
+        connection.execute("PRAGMA foreign_keys = ON")
         connection.row_factory = sqlite3.Row
         return connection
+
+    register_auth(app, connect)
+
+    @app.errorhandler(413)
+    def body_too_large(_error):
+        return jsonify(error="The request is too large."), 413
 
     @app.errorhandler(404)
     def not_found(_error):
@@ -95,7 +119,7 @@ def create_app(database_path=DATABASE_PATH):
     @app.get("/api/products")
     def list_products():
         with closing(connect()) as connection:
-            rows = connection.execute(f"SELECT {PRODUCT_COLUMNS} FROM products ORDER BY id")
+            rows = connection.execute(f"SELECT {PRODUCT_COLUMNS} FROM products WHERE archived_at IS NULL ORDER BY id")
             return jsonify([dict(row) for row in rows])
 
     @app.get("/api/products/<int:product_id>")
@@ -104,7 +128,7 @@ def create_app(database_path=DATABASE_PATH):
             return not_found(None)
         with closing(connect()) as connection:
             row = connection.execute(
-                f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ?", (product_id,)
+                f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ? AND archived_at IS NULL", (product_id,)
             ).fetchone()
         if row is None:
             return not_found(None)
@@ -130,26 +154,47 @@ def create_app(database_path=DATABASE_PATH):
             return not_found(None)
         payload = request.get_json(silent=True)
         values = read_product(payload)
+        version = read_version(payload)
         image = read_image(payload.get("image_data"))
         with closing(connect()) as connection, connection:
             row = connection.execute(
                 f"""UPDATE products SET sku = ?, name = ?, category = ?, price_cents = ?,
-                    quantity = ?, low_stock_threshold = ?,
-                    image_data = CASE WHEN ? THEN ? ELSE image_data END WHERE id = ? RETURNING {PRODUCT_COLUMNS}""",
-                (*values, "image_data" in payload, image, product_id),
+                    quantity = ?, low_stock_threshold = ?, version = version + 1,
+                    image_data = CASE WHEN ? THEN ? ELSE image_data END
+                    WHERE id = ? AND version = ? AND archived_at IS NULL RETURNING {PRODUCT_COLUMNS}""",
+                (*values, "image_data" in payload, image, product_id, version),
             ).fetchone()
-        if row is None:
-            return not_found(None)
+            if row is None:
+                return product_write_conflict(connection, product_id)
         return jsonify(dict(row))
+
+    def product_write_conflict(connection, product_id):
+        current = connection.execute(
+            f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ? AND archived_at IS NULL", (product_id,),
+        ).fetchone()
+        if current is None:
+            return not_found(None)
+        return jsonify(error="This product changed. Review the latest details and try again.", product=dict(current)), 409
 
     @app.delete("/api/products/<int:product_id>")
     def delete_product(product_id):
         if product_id > SQLITE_MAX_INTEGER:
             return not_found(None)
+        version = read_version(request.get_json(silent=True))
         with closing(connect()) as connection, connection:
-            deleted = connection.execute("DELETE FROM products WHERE id = ?", (product_id,)).rowcount
-        if not deleted:
-            return not_found(None)
+            connection.execute("BEGIN IMMEDIATE")
+            product = connection.execute(
+                "SELECT version FROM products WHERE id = ? AND archived_at IS NULL", (product_id,),
+            ).fetchone()
+            if product is None or product["version"] != version:
+                return product_write_conflict(connection, product_id)
+            if connection.execute("SELECT 1 FROM sales WHERE restock_product_id = ? LIMIT 1", (product_id,)).fetchone():
+                connection.execute(
+                    """UPDATE products SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                        version = version + 1 WHERE id = ?""", (product_id,),
+                )
+                return jsonify(archived=True)
+            connection.execute("DELETE FROM products WHERE id = ?", (product_id,))
         return "", 204
 
     @app.get("/api/sales")
@@ -188,7 +233,7 @@ def create_app(database_path=DATABASE_PATH):
                 return jsonify(sale=dict(previous), product=None)
 
             product = connection.execute(
-                f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ?", (product_id,)
+                f"SELECT {PRODUCT_COLUMNS} FROM products WHERE id = ? AND archived_at IS NULL", (product_id,)
             ).fetchone()
             if product is None:
                 return not_found(None)
@@ -204,7 +249,7 @@ def create_app(database_path=DATABASE_PATH):
                 (request_id, product_id, product["sku"], product["name"], quantity, product["price_cents"], total, sold_at, product_id),
             ).fetchone()
             updated = connection.execute(
-                f"UPDATE products SET quantity = quantity - ? WHERE id = ? RETURNING {PRODUCT_COLUMNS}",
+                f"UPDATE products SET quantity = quantity - ?, version = version + 1 WHERE id = ? RETURNING {PRODUCT_COLUMNS}",
                 (quantity, product_id),
             ).fetchone()
         return jsonify(sale=dict(sale), product=dict(updated)), 201
@@ -243,7 +288,7 @@ def create_app(database_path=DATABASE_PATH):
                 return jsonify(error="The original product could not be identified. No stock was restored."), 409
 
             restored = connection.execute(
-                f"""UPDATE products SET quantity = quantity + ?
+                f"""UPDATE products SET quantity = quantity + ?, version = version + 1
                     WHERE id = ? AND quantity <= ? RETURNING {PRODUCT_COLUMNS}""",
                 (sale["quantity"], sale["restock_product_id"], SQLITE_MAX_INTEGER - sale["quantity"]),
             ).fetchone()

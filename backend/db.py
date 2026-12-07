@@ -16,6 +16,10 @@ def initialize_database(database_path=DATABASE_PATH):
             columns = {column[1] for column in connection.execute("PRAGMA table_info(products)")}
             if "image_data" not in columns:
                 connection.execute("ALTER TABLE products ADD COLUMN image_data TEXT")
+            if "version" not in columns:
+                connection.execute("ALTER TABLE products ADD COLUMN version INTEGER NOT NULL DEFAULT 0 CHECK (version >= 0)")
+            if "archived_at" not in columns:
+                connection.execute("ALTER TABLE products ADD COLUMN archived_at TEXT")
             sale_columns = {column[1] for column in connection.execute("PRAGMA table_info(sales)")}
             if "cancelled_at" not in sale_columns:
                 connection.execute("ALTER TABLE sales ADD COLUMN cancelled_at TEXT")
@@ -28,6 +32,7 @@ def initialize_database(database_path=DATABASE_PATH):
                         AND products.sku = sales.sku
                     )
                 """)
+            connection.execute("CREATE INDEX IF NOT EXISTS sales_restock_product ON sales(restock_product_id)")
             connection.execute("""
                 CREATE TRIGGER IF NOT EXISTS unlink_deleted_product
                 AFTER DELETE ON products

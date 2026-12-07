@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowDownRight, ArrowUpRight, BarChart3, Bell, Boxes, CalendarDays,
-  Check, CircleAlert, DollarSign, Layers3, LayoutDashboard, Menu,
+  Check, CircleAlert, DollarSign, Layers3, LayoutDashboard, LogOut, Menu,
   Moon, Package, Pencil, Plus, Search, Settings, ShoppingBag, Sparkles, Sun, Trash2, X,
 } from 'lucide-react'
 import { Area, Bar, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
@@ -53,12 +53,21 @@ const legacyImportKey = 'smart-inventory-products-imported'
 async function productRequest(url, method = 'GET', data) {
   const response = await fetch(url, {
     method,
-    ...(data && { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
+    headers: {
+      ...(method !== 'GET' && { 'X-Smartstock-Request': '1' }),
+      ...(data && { 'Content-Type': 'application/json' }),
+    },
+    ...(data && { body: JSON.stringify(data) }),
   })
   if (!response.ok) {
     const body = await response.json().catch(() => null)
     const error = new Error(body?.error || 'Could not reach the service. Try again.')
     error.product = body?.product
+    error.status = response.status
+    error.retryAfter = Number(response.headers.get('Retry-After'))
+    if (response.status === 401 && !url.startsWith('/api/auth/')) {
+      window.dispatchEvent(new Event('smartstock-session-ended'))
+    }
     throw error
   }
   return response.status === 204 ? null : response.json()
@@ -81,15 +90,17 @@ function productPayload(product, sku = product.sku) {
     quantity: Number(product.quantity),
     low_stock_threshold: Number(product.threshold),
     image_data: product.image_data,
+    version: product.version,
   }
 }
 
 function ProductTable({ products, search, onEdit, onDelete, compact = false }) {
+  const canEdit = Boolean(onEdit && onDelete)
   const filtered = products.filter(p => `${p.name} ${p.category} ${p.sku}`.toLowerCase().includes(search.toLowerCase()))
   return (
     <div className="table-scroll">
       <table>
-        <thead><tr><th>PRODUCT</th><th>CATEGORY</th><th>PRICE</th><th>STOCK</th><th>STATUS</th><th aria-label="Actions" /></tr></thead>
+        <thead><tr><th>PRODUCT</th><th>CATEGORY</th><th>PRICE</th><th>STOCK</th><th>STATUS</th>{canEdit && <th aria-label="Actions" />}</tr></thead>
         <tbody>
           {filtered.slice(0, compact ? 5 : undefined).map(p => {
             const low = p.quantity <= p.threshold
@@ -99,10 +110,10 @@ function ProductTable({ products, search, onEdit, onDelete, compact = false }) {
               <td className="price-cell">{money(p.price)}</td>
               <td><span className="stock-count">{p.quantity}</span> <span className="stock-units">units</span></td>
               <td><span className={`status ${low ? 'low' : 'good'}`}><span className="status-dot" />{low ? 'Low stock' : 'In stock'}</span></td>
-              <td><div className="row-actions"><button className="icon-button" title={`Edit ${p.name}`} aria-label={`Edit ${p.name}`} onClick={() => onEdit(p)}><Pencil size={15} /></button><button className="icon-button danger-action" title={`Delete ${p.name}`} aria-label={`Delete ${p.name}`} onClick={() => onDelete(p)}><Trash2 size={15} /></button></div></td>
+              {canEdit && <td><div className="row-actions"><button className="icon-button" title={`Edit ${p.name}`} aria-label={`Edit ${p.name}`} onClick={() => onEdit(p)}><Pencil size={15} /></button><button className="icon-button danger-action" title={`Delete ${p.name}`} aria-label={`Delete ${p.name}`} onClick={() => onDelete(p)}><Trash2 size={15} /></button></div></td>}
             </tr>
           })}
-          {!filtered.length && <tr><td colSpan="6" className="empty-row">No products found.</td></tr>}
+          {!filtered.length && <tr><td colSpan={canEdit ? 6 : 5} className="empty-row">No products found.</td></tr>}
         </tbody>
       </table>
     </div>
@@ -496,7 +507,7 @@ function compareSales(a, b) {
   return Date.parse(b.created_at) - Date.parse(a.created_at) || b.id - a.id
 }
 
-function SalesWorkspace({ products, onStockChange, onStockReload, catalogReady }) {
+function SalesWorkspace({ products, onStockChange, onStockReload, catalogReady, canManage }) {
   const [sales, setSales] = useState([])
   const [history, setHistory] = useState({ loading: true, error: '' })
   const [historyAttempt, setHistoryAttempt] = useState(0)
@@ -675,7 +686,7 @@ function SalesWorkspace({ products, onStockChange, onStockReload, catalogReady }
                   <td>{sale.quantity}</td>
                   <td>{money(sale.unit_price_cents / 100)}</td>
                   <td>{money(sale.total_cents / 100)}</td>
-                  <td>{sale.cancelled_at ? <span className="status low">Cancelled</span> : (
+                  <td>{sale.cancelled_at ? <span className="status low">Cancelled</span> : canManage && (
                     <div className="sale-date-actions">
                       <button className="secondary-btn" type="button" disabled={datePending || cancellingId !== null} onClick={() => openDateEdit(sale)}>Edit date</button>
                       <button className="secondary-btn" type="button" disabled={pending || datePending || cancellingId !== null} onClick={() => cancelSale(sale)}>
@@ -694,7 +705,103 @@ function SalesWorkspace({ products, onStockChange, onStockReload, catalogReady }
   )
 }
 
+function Login({ onLogin, initialError }) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState(initialError)
+  const theme = stored('smart-inventory-theme', 'light')
+
+  async function signIn(event) {
+    event.preventDefault()
+    const fields = new FormData(event.currentTarget)
+    setBusy(true)
+    setError('')
+    try {
+      const { user } = await productRequest('/api/auth/login', 'POST', {
+        username: fields.get('username'),
+        password: fields.get('password'),
+      })
+      onLogin(user)
+    } catch (failure) {
+      setError(failure.status === 429 && failure.retryAfter
+        ? 'Too many attempts. Try again in ' + Math.ceil(failure.retryAfter / 60) + ' minutes.'
+        : failure.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <main className={'app-shell auth-shell theme-' + theme}>
+      <section className="panel auth-card" aria-labelledby="login-heading">
+        <div className="auth-brand"><span><Layers3 size={23} aria-hidden="true" /></span>Smartstock</div>
+        <h1 id="login-heading">Sign in to Smartstock</h1>
+        <p>Access your store inventory and sales workspace.</p>
+        <form className="sale-form" onSubmit={signIn}>
+          <label>Username<input name="username" autoComplete="username" maxLength={64} required /></label>
+          <label>Password<input name="password" type="password" autoComplete="current-password" maxLength={256} required /></label>
+          {error && <p role="alert">{error}</p>}
+          <button className="primary-btn" type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</button>
+        </form>
+      </section>
+    </main>
+  )
+}
+
 export default function App() {
+  const [user, setUser] = useState(undefined)
+  const [sessionError, setSessionError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const expire = () => {
+      setSessionError('Your session ended. Sign in again.')
+      setUser(null)
+    }
+    window.addEventListener('smartstock-session-ended', expire)
+    productRequest('/api/auth/session').then(result => {
+      if (active) setUser(result.user)
+    }).catch(error => {
+      if (!active) return
+      if (error.status !== 401) setSessionError(error.message)
+      setUser(null)
+    })
+    return () => {
+      active = false
+      window.removeEventListener('smartstock-session-ended', expire)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!user?.expires_at) return
+    const timeout = setTimeout(() => {
+      setSessionError('Your session ended. Sign in again.')
+      setUser(null)
+    }, Math.max(0, user.expires_at * 1000 - Date.now()))
+    return () => clearTimeout(timeout)
+  }, [user])
+
+  if (user === undefined) return <main className="app-shell auth-shell"><p role="status">Checking your session…</p></main>
+  if (!user) return <Login onLogin={setUser} initialError={sessionError} />
+  return <Workspace key={user.id} user={user} onLogout={() => { setSessionError(''); setUser(null) }} />
+}
+
+function Workspace({ user, onLogout }) {
+  const canManage = user.role === 'manager'
+  const [signingOut, setSigningOut] = useState(false)
+
+  async function signOut() {
+    setSigningOut(true)
+    try {
+      await productRequest('/api/auth/logout', 'POST')
+      onLogout()
+    } catch (error) {
+      if (error.status === 401) onLogout()
+      else setToast(error.message)
+    } finally {
+      setSigningOut(false)
+    }
+  }
+
   const [products, setProducts] = useState([])
   const [legacyProducts, setLegacyProducts] = useState(() => stored(legacyImportKey, false) ? [] : stored(legacyProductsKey, []))
   const [catalogStatus, setCatalogStatus] = useState({ loading: true, error: '' })
@@ -762,7 +869,7 @@ export default function App() {
   function openEditProduct(product) {
     if (busy) return
     setEditingId(product.id)
-    setForm({ sku: product.sku, name: product.name, category: product.category, price: String(product.price), quantity: String(product.quantity), threshold: String(product.threshold), image_data: product.image_data ?? null })
+    setForm({ sku: product.sku, name: product.name, category: product.category, price: String(product.price), quantity: String(product.quantity), threshold: String(product.threshold), version: product.version, image_data: product.image_data ?? null })
     setFormError('')
     setModal(true)
   }
@@ -804,20 +911,24 @@ export default function App() {
       setToast(editingId ? 'Product updated successfully' : 'New product added successfully')
       setModal(false)
     } catch (error) {
-      setFormError(error.message)
+      if (editingId && (error.status === 404 || error.status === 409)) {
+        setReload(value => value + 1)
+      }
+      setFormError(error.product ? error.message + ' Close this form and reopen the product.' : error.message)
     } finally {
       setBusy(false)
     }
   }
 
   async function removeProduct(product) {
-    if (busy || !window.confirm(`Delete "${product.name}"?`)) return
+    if (busy || !window.confirm(`Remove "${product.name}" from the catalog? Products with sales will be archived.`)) return
     setBusy(true)
     try {
-      await productRequest(`${productUrl}/${product.id}`, 'DELETE')
+      const result = await productRequest(`${productUrl}/${product.id}`, 'DELETE', { version: product.version })
       setProducts(items => items.filter(item => item.id !== product.id))
-      setToast('Product deleted')
+      setToast(result?.archived ? 'Product archived. Sales history was kept.' : 'Product deleted')
     } catch (error) {
+      if (error.status === 404 || error.status === 409) setReload(value => value + 1)
       setToast(error.message)
     } finally {
       setBusy(false)
@@ -847,6 +958,7 @@ export default function App() {
   }
 
   function navigate(next, { query = '', lowOnly: showLow = false } = {}) {
+    if (!canManage && ['Reports', 'Settings'].includes(next)) return
     setPage(next)
     setSearch(query)
     setLowOnly(showLow)
@@ -883,7 +995,7 @@ export default function App() {
             <X size={20} aria-hidden="true" />
           </button>
           <nav className="sidebar-nav" aria-label="Mobile navigation">
-            {nav.map(section => <div className="nav-section" key={section.heading}>
+            {nav.filter(section => canManage || section.heading !== 'MANAGE').map(section => <div className="nav-section" key={section.heading}>
               <div className="nav-heading">{section.heading}</div>
               {section.items.map(item => (
                 <button key={item.name} type="button" onClick={() => navigate(item.name)} autoFocus={page === item.name}
@@ -908,7 +1020,7 @@ export default function App() {
             </button>
           </div>
           <nav className="top-nav" aria-label="Main navigation">
-            {primaryPages.map(item => (
+            {primaryPages.filter(item => canManage || item.name !== 'Reports').map(item => (
               <button type="button" key={item.name} onClick={() => navigate(item.name)}
                 aria-current={page === item.name ? 'page' : undefined}>
                 <item.icon size={15} aria-hidden="true" /><span>{item.name}</span>
@@ -940,17 +1052,19 @@ export default function App() {
                 )) : <p>No products are running low.</p>) : <p>Stock alerts are currently unavailable.</p>}
               </div>}
             </div>
-            <button className="icon-button settings-button" type="button" aria-label="Settings" title="Settings"
+            {canManage && <button className="icon-button settings-button" type="button" aria-label="Settings" title="Settings"
               aria-current={page === 'Settings' ? 'page' : undefined} onClick={() => navigate('Settings')}>
               <Settings size={18} aria-hidden="true" />
-            </button>
+            </button>}
+            <button className="icon-button" type="button" aria-label="Sign out" title="Sign out"
+              disabled={signingOut} onClick={signOut}><LogOut size={18} aria-hidden="true" /></button>
           </div>
         </header>
 
         <div className={`content-area${page === 'Overview' ? ' overview-content' : ''}`}>
           {catalogStatus.loading && <p role="status">Loading products...</p>}
           {catalogStatus.error && <div className="catalog-alert" role="alert"><p>{catalogStatus.error}</p><button className="secondary-btn" onClick={() => { setCatalogStatus({ loading: true, error: '' }); setReload(value => value + 1) }}>Retry</button></div>}
-          {!catalogStatus.loading && !catalogStatus.error && Array.isArray(legacyProducts) && legacyProducts.length > 0 && (
+          {canManage && !catalogStatus.loading && !catalogStatus.error && Array.isArray(legacyProducts) && legacyProducts.length > 0 && (
             <button className="secondary-btn import-products" disabled={busy} onClick={importBrowserProducts}>Import saved browser products</button>
           )}
           <div className="page-intro rise">
@@ -959,7 +1073,7 @@ export default function App() {
               {page === 'Overview' && <button className="secondary-btn hero-secondary" type="button" onClick={() => navigate('Sales')}>
                 <ShoppingBag size={16} aria-hidden="true" /> Record sale
               </button>}
-              {['Overview', 'Products', 'Inventory'].includes(page) && (
+              {canManage && ['Overview', 'Products', 'Inventory'].includes(page) && (
                 <button className="primary-btn hero-primary" type="button" aria-label="Add product" disabled={busy || !catalogReady} onClick={openNewProduct}>
                   <Plus size={17} aria-hidden="true" /> Add product
                 </button>
@@ -976,7 +1090,7 @@ export default function App() {
                     <div><h2>Inventory snapshot</h2><p>{products.length.toLocaleString()} products · {totalUnits.toLocaleString()} units in stock</p></div>
                     <button className="panel-link" type="button" onClick={() => navigate('Products')}>View catalog</button>
                   </div>
-                  <ProductTable products={products} search={search} onEdit={openEditProduct} onDelete={removeProduct} compact />
+                  <ProductTable products={products} search={search} onEdit={canManage ? openEditProduct : undefined} onDelete={canManage ? removeProduct : undefined} compact />
                 </section>
               }
             />
@@ -1000,12 +1114,13 @@ export default function App() {
                   </div>
                 </div>
               </div>
-              <ProductTable products={inventoryProducts} search={search} onEdit={openEditProduct} onDelete={removeProduct} />
+              <ProductTable products={inventoryProducts} search={search} onEdit={canManage ? openEditProduct : undefined} onDelete={canManage ? removeProduct : undefined} />
             </section>
           )}
 
           {page === 'Sales' && <SalesWorkspace
             products={products}
+            canManage={canManage}
             catalogReady={!catalogStatus.loading && !catalogStatus.error && !busy}
             onStockChange={item => setProducts(items => items.map(product => product.id === item.id ? displayProduct(item) : product))}
             onStockReload={() => setReload(value => value + 1)}
@@ -1013,14 +1128,14 @@ export default function App() {
 
           {page === 'AI Insights' && <RestockInsights products={products} catalogStatus={catalogStatus} />}
 
-          {page === 'Reports' && <ReportsWorkspace
+          {canManage && page === 'Reports' && <ReportsWorkspace
             products={products}
             totalUnits={totalUnits}
             inventoryValue={inventoryValue}
             lowProducts={lowProducts}
             catalogReady={!catalogStatus.loading && !catalogStatus.error}
           />}
-          {page === 'Settings' && <WorkspaceSettings
+          {canManage && page === 'Settings' && <WorkspaceSettings
             theme={theme}
             onThemeChange={setTheme}
             defaultThreshold={defaultThreshold}
@@ -1033,7 +1148,7 @@ export default function App() {
 
       {toast && <div className="toast" role="status"><span><Check size={17} /></span>{toast}</div>}
 
-      {modal && <div className="modal-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setModal(false) }}><form className="product-modal" onSubmit={saveProduct}><div className="modal-head"><div><span className="section-kicker">PRODUCT CATALOG</span><h2>{editingId ? 'Edit product' : 'Add a new product'}</h2><p>Keep your inventory organized.</p></div><button type="button" className="icon-button" disabled={busy} onClick={() => setModal(false)} aria-label="Close"><X size={20} /></button></div><label>Product name<input required autoFocus placeholder="e.g. Wireless Keyboard" maxLength="70" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} /></label><label>SKU<input required placeholder="e.g. P-107" value={form.sku} onChange={e => setForm(f => ({ ...f, sku: e.target.value }))} /></label><label>Category<select value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))}><option>Electronics</option><option>Home & Living</option><option>Accessories</option><option>Clothing</option><option>Other</option></select></label><div className="form-grid"><label>Price ($)<input required type="number" min="0" step="0.01" placeholder="0.00" value={form.price} onChange={e => setForm(f => ({ ...f, price: e.target.value }))} /></label><label>Stock quantity<input required type="number" min="0" step="1" placeholder="0" value={form.quantity} onChange={e => setForm(f => ({ ...f, quantity: e.target.value }))} /></label></div><label>Low stock alert threshold<input required type="number" min="0" step="1" placeholder="10" value={form.threshold} onChange={e => setForm(f => ({ ...f, threshold: e.target.value }))} /></label><div className="product-image-field">
+      {modal && <div className="modal-overlay" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setModal(false) }}><form className="product-modal" onSubmit={saveProduct}><div className="modal-head"><div><span className="section-kicker">PRODUCT CATALOG</span><h2>{editingId ? 'Edit product' : 'Add a new product'}</h2><p>Keep your inventory organized.</p></div><button type="button" className="icon-button" disabled={busy} onClick={() => setModal(false)} aria-label="Close"><X size={20} /></button></div><label>Product name<input required autoFocus placeholder="e.g. Wireless Keyboard" maxLength="70" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))} /></label><label>SKU<input required placeholder="e.g. P-107" value={form.sku} onChange={e => setForm(f => ({ ...f, sku: e.target.value }))} /></label><label>Category<select value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))}>{[...new Set(["Electronics", "Home & Living", "Accessories", "Clothing", "Other", form.category])].map(category => <option key={category}>{category}</option>)}</select></label><div className="form-grid"><label>Price ($)<input required type="number" min="0" step="0.01" placeholder="0.00" value={form.price} onChange={e => setForm(f => ({ ...f, price: e.target.value }))} /></label><label>Stock quantity<input required type="number" min="0" step="1" placeholder="0" value={form.quantity} onChange={e => setForm(f => ({ ...f, quantity: e.target.value }))} /></label></div><label>Low stock alert threshold<input required type="number" min="0" step="1" placeholder="10" value={form.threshold} onChange={e => setForm(f => ({ ...f, threshold: e.target.value }))} /></label><div className="product-image-field">
         <label>Product photo (optional)
           <input type="file" accept="image/jpeg,image/png,image/webp" disabled={busy} onChange={selectProductImage} />
         </label>
