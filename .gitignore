@@ -1,0 +1,18 @@
+
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.venv/
+node_modules/
+*.sqlite3*
+__pycache__/
+.pytest_cache/
+
+# Unused Vite starter files
+/frontend/frontend/
+/frontend/src/assets/hero.png
+/frontend/src/assets/react.svg
+/frontend/src/assets/vite.svg
+/frontend/public/icons.svg
